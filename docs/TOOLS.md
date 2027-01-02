@@ -1,6 +1,6 @@
 # HeLa Membrane: canonical tools
 
-Server version **3.0.6**. Generated from the ecosystem schema catalog; regenerate with `npm run docs:generate -- --servers` in the ecosystem checkout.
+Server version **3.1.0**. Generated from the ecosystem schema catalog; regenerate with `npm run docs:generate -- --servers` in the ecosystem checkout.
 
 Only names advertised by `tools/list` are listed here. Older aliases in migration examples are not additional tools. Runtime namespace prefixes are optional and do not change these server-local names.
 
@@ -59,6 +59,10 @@ Search for text patterns in files
 ## `stop_watching`
 
 Stop watching a file or directory
+
+## `verify_dataset_integrity`
+
+Check that a transformed dataset kept its records and payload: compares source and target record counts, missing/null/empty required fields and payload bytes per record, and returns metrics, SHA-256 hashes and sample hashes. Reads JSON, JSONL, CSV, TSV and FASTA by file suffix, up to 64 MiB and 1,000,000 records per file. Any failed check returns status "failed" with isError, so hela.pipe stops. It detects gross loss, not changed meaning.
 
 ## `watch_file`
 

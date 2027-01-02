@@ -1,3 +1,8 @@
+## [3.1.0] - 2027-01-02
+
+### Added
+- `verify_dataset_integrity` compares a transformed JSON, JSONL, CSV, TSV or FASTA file with its source: record counts, missing/null/empty fields, payload bytes per record (per field and overall), SHA-256 of both files and sample hashes. A failed check, an unreadable file or an invalid argument returns `status: "failed"` with MCP `isError` in both envelope modes, so `hela.pipe` stops before the next step. The tool is read-only, annotated as such, and covered by `HELA_ALLOWED_ROOTS`.
+
 ## [3.0.6] - 2026-11-22
 
 ### Fixed

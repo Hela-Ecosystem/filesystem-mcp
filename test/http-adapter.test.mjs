@@ -46,6 +46,7 @@ test('FileSystem MCP Stateless HTTP Adapter (P2-D1)', async (t) => {
     const body = await res.json();
     assert.ok(Array.isArray(body.result?.tools));
     assert.ok(body.result.tools.some(t => t.name === 'read_file'));
+    assert.equal(body.result.tools.find(t => t.name === 'verify_dataset_integrity')?.annotations?.readOnlyHint, true);
   });
 
   await server.stop();

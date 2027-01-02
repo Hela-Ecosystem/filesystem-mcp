@@ -8,6 +8,8 @@
  * payload byte-for-byte identical to before.
  */
 
+import type { DatasetIntegrityReport } from './dataset-integrity.js';
+
 export interface HelaArtifactRef {
   uri: string;
   sha256?: string;
@@ -69,6 +71,7 @@ export const TOOL_SIDE_EFFECTS: Record<string, string[]> = {
   watch_file: ['filesystem-watch'],
   stop_watching: ['filesystem-watch'],
   compare_files: [],
+  verify_dataset_integrity: [],
   archive_files: ['filesystem-write'],
   extract_archive: ['filesystem-write'],
   get_directory_size: [],
@@ -147,4 +150,23 @@ export function errorResult(toolName: string, message: string) {
     };
   }
   return textBlock(JSON.stringify(wrapError(toolName, message), null, 2));
+}
+
+export type DatasetIntegrityEnvelope = HelaResult<DatasetIntegrityReport>
+  & Pick<DatasetIntegrityReport, 'status' | 'success' | 'ok' | 'error'>;
+
+/**
+ * Responder for verify_dataset_integrity only. A failed assertion is a failed tool call in both envelope modes, and it
+ * keeps its metrics; text and structured content carry the same body.
+ */
+export function datasetIntegrityResult(report: DatasetIntegrityReport) {
+  const { status, success, ok, error } = report;
+  const body: DatasetIntegrityReport | DatasetIntegrityEnvelope = isEnvelopeEnabled()
+    ? { ...wrapResult(report.tool, report, report.message), status, success, ok, ...(error ? { error } : {}) }
+    : report;
+  return {
+    ...textBlock(JSON.stringify(body, null, 2)),
+    structuredContent: body as unknown as Record<string, unknown>,
+    ...(ok ? {} : { isError: true }),
+  };
 }

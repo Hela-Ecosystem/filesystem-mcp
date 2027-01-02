@@ -14,7 +14,7 @@ const ALL_TOOLS = [
   'read_file', 'write_file', 'copy_file', 'move_file', 'delete_file',
   'get_file_info', 'create_directory', 'list_directory', 'find_files',
   'search_in_files', 'watch_file', 'stop_watching', 'compare_files',
-  'archive_files', 'extract_archive', 'get_directory_size',
+  'archive_files', 'extract_archive', 'get_directory_size', 'verify_dataset_integrity',
 ];
 const WRITE_TOOLS = new Set([
   'write_file', 'copy_file', 'move_file', 'delete_file', 'create_directory',

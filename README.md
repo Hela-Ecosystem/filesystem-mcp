@@ -1,7 +1,7 @@
 # FileSystem MCP Server
 
 <!-- hela:version:start -->
-**MCP server:** `hela-membrane` · **Version:** `3.0.6` · **Canonical tools:** 16. [Current tool reference](docs/TOOLS.md).
+**MCP server:** `hela-membrane` · **Version:** `3.1.0` · **Canonical tools:** 17. [Current tool reference](docs/TOOLS.md).
 <!-- hela:version:end -->
 
 
@@ -62,6 +62,7 @@ A comprehensive Model Context Protocol (MCP) server for advanced file system ope
 - **Text Search**: Search for patterns in files with context and filtering
 - **File Watching**: Watch files and directories for changes with event handling
 - **File Comparison**: Compare files with whitespace and case sensitivity options
+- **Dataset Integrity**: Verify that a transformed JSON, JSONL, CSV, TSV or FASTA file kept its records and payload
 - **Archiving**: Create and extract archives in multiple formats (ZIP, TAR, GZIP)
 - **Batch Operations**: Perform operations on multiple files efficiently
 
@@ -320,7 +321,7 @@ npm start
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `HELA_ALLOWED_ROOTS` (or `ALLOWED_ROOTS`) | *unset = full access* | Colon-separated workspace roots; when set, every path argument is canonicalized (symlink-aware, including non-existent tails) and tools outside the roots are denied. Directory listings, search and glob results skip symbolic links entirely, so a link inside a root cannot expose metadata or descendants outside it. Logged to stderr on startup either way. |
-| `HELA_ENVELOPE` | *unset = off* | Set to `true` to wrap tool results in the canonical HeLaResult envelope (`ok/summary/data/artifacts/provenance/warnings/sideEffects/execution`; mutating tools also report `sideEffects`). Off = byte-identical legacy output. |
+| `HELA_ENVELOPE` | *unset = off* | Set to `true` to wrap tool results in the canonical HeLaResult envelope (`ok/summary/data/artifacts/provenance/warnings/sideEffects/execution`; mutating tools also report `sideEffects`). Off = byte-identical legacy output. `verify_dataset_integrity` reports its outcome and `structuredContent` in both modes. |
 
 ### For Cursor IDE
 
@@ -861,6 +862,74 @@ Compare two files and show differences.
   }
 }
 ```
+
+#### `verify_dataset_integrity` - Verify a Transformed Dataset
+Compare a transformed dataset with its source and fail if records or payload were lost. Read-only, no LLM, no external dependencies.
+
+**Parameters:**
+- `sourcePath` (required): Original dataset. Keep it unchanged; the same file (or a hard link to it) as both inputs is refused.
+- `targetPath` (required): Transformed dataset
+- `requiredFields` (optional): 1-128 unique top-level keys or column names, matched literally. Default: source keys that hold a string (JSON/JSONL), every column (CSV/TSV), or `sequence` (FASTA). FASTA input always includes `sequence`.
+- `minPayloadRatio` (optional): Minimum target/source mean payload bytes per record, 0 to 1 (default: 0.5)
+- `allowRowDelta` (optional): `false` or `0` for equal counts, `N` for a difference of up to N records, `true` for any non-empty target (default: false)
+
+**Example:**
+```json
+{
+  "name": "verify_dataset_integrity",
+  "arguments": {
+    "sourcePath": "/data/run-1/source.jsonl",
+    "targetPath": "/data/run-1/target.jsonl",
+    "requiredFields": ["sequence"],
+    "minPayloadRatio": 1,
+    "allowRowDelta": false
+  }
+}
+```
+
+**What must hold for `status: "ok"`:**
+1. Both files parse completely and contain at least one record.
+2. The record count difference is within `allowRowDelta`.
+3. Every selected field has a value in every record of **both** files. Missing, null and blank values are counted separately; objects, arrays and unsafe numbers count as invalid types. All of them fail; `0` and `false` are values.
+4. Mean payload bytes per record reach `minPayloadRatio` for **each** field and for all fields together, so growth in one field cannot hide the loss of another.
+
+Anything else, including unreadable files and invalid arguments, returns `status: "failed"`, `ok: false`, `success: false` and MCP `isError: true`, which stops `hela.pipe` under `onError: "stop"`.
+
+**Response (abridged):**
+```json
+{
+  "tool": "verify_dataset_integrity",
+  "schemaVersion": 1,
+  "status": "failed",
+  "success": false,
+  "ok": false,
+  "error": "target has 2000 of 2000 records with an empty value (target, field \"sequence\", record 0); 2 more failure(s)",
+  "options": { "requiredFields": ["sequence"], "minPayloadRatio": 1, "allowRowDelta": false },
+  "source": { "format": "jsonl", "sha256": "...", "recordCount": 2000, "fields": { "sequence": { "emptyCount": 0, "bytes": { "min": 41, "median": 310, "total": 640112 } } }, "samples": [] },
+  "target": { "format": "jsonl", "sha256": "...", "recordCount": 2000, "fields": { "sequence": { "emptyCount": 2000, "bytes": { "min": 0, "median": 0, "total": 0 } } }, "samples": [] },
+  "comparison": { "rowDelta": 0, "payloadByteRatio": 0, "normalizedPayloadByteRatio": 0, "sampleAlignment": "ordinal", "matchingSamplePayloads": 0 },
+  "failures": [{ "code": "EMPTY_FIELD", "field": "sequence", "fileRole": "target", "recordIndex": 0 }]
+}
+```
+
+`payloadByteRatio` is the raw total and is reported only; the gate uses the per-record mean (`normalized...`). `errorCode` is set when verification could not run or had no usable baseline, for example `MALFORMED_JSON`, `FILE_NOT_FOUND`, `PATH_DENIED`, `INVALID_ARGUMENTS`, `RESOURCE_LIMIT_EXCEEDED` or `EMPTY_SOURCE`. At most 128 `failures` are listed; `failuresOmitted` counts the rest.
+
+**Formats** are chosen by suffix and may differ between the two files:
+
+| Suffix | Records |
+|--------|---------|
+| `.json` | A top-level array of objects, or one object as one record |
+| `.jsonl`, `.ndjson` | One object per non-blank line |
+| `.csv`, `.tsv` | Header required; quoted fields may hold delimiters, line breaks and `""`. Rows must match the header width, and cells are not trimmed |
+| `.fa`, `.fasta`, `.faa`, `.fna` | Fields `id`, `description`, `sequence`; letters and `* ? . -` only, no comments or line numbers |
+
+**Limits:**
+- 64 MiB, 1,000,000 records and 128 fields per file. Exceeding a bound fails; nothing is sampled or cut short.
+- Files must be UTF-8 and uncompressed.
+- The file hashes cover raw bytes and normally differ after a transformation; a difference alone is not a failure. Sample hashes cover at most five records and are diagnostic.
+- It detects gross loss. It does not detect same-length substitutions, reordering or changed meaning, and the default ratio of 0.5 lets half the payload go. Use `1` plus your own exact checks where fidelity matters.
+- Duplicate keys inside one JSON object are not detected; the last one wins.
+- The result describes the files as they were read. Recheck the returned `target.sha256` before consuming the target.
 
 #### `archive_files` - Create Archive
 Create archive from files.

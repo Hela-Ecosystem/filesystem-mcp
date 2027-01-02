@@ -11,7 +11,8 @@ import { FileOperations } from './file-operations.js';
 import { DirectoryOperations } from './directory-operations.js';
 import { AdvancedOperations } from './advanced-operations.js';
 import { loadWorkspacePolicy, policyCheck, type WorkspacePolicy } from './policy.js';
-import { textResult, errorResult } from './envelope.js';
+import { textResult, errorResult, datasetIntegrityResult } from './envelope.js';
+import { DatasetIntegrityOperations, VERIFY_DATASET_TOOL, failedIntegrityReport } from './dataset-integrity.js';
 import { HttpAdapter } from './http-adapter.js';
 import { VERSION } from './version.js';
 
@@ -44,6 +45,7 @@ import {
   SearchInFilesSchema,
   WatchFileSchema,
   CompareFilesSchema,
+  VerifyDatasetIntegritySchema,
   ArchiveFilesSchema,
   GetFileInfoSchema
 } from './types.js';
@@ -315,6 +317,39 @@ export class FileSystemMCPServer {
             }
           },
           {
+            name: VERIFY_DATASET_TOOL,
+            description: 'Check that a transformed dataset kept its records and payload: compares source and target record counts, missing/null/empty required fields and payload bytes per record, and returns metrics, SHA-256 hashes and sample hashes. Reads JSON, JSONL, CSV, TSV and FASTA by file suffix, up to 64 MiB and 1,000,000 records per file. Any failed check returns status "failed" with isError, so hela.pipe stops. It detects gross loss, not changed meaning.',
+            annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+            inputSchema: {
+              type: 'object',
+              properties: {
+                sourcePath: { type: 'string', minLength: 1, description: 'Original dataset, kept unchanged by the transformation' },
+                targetPath: { type: 'string', minLength: 1, description: 'Transformed dataset to verify' },
+                requiredFields: {
+                  type: 'array',
+                  items: { type: 'string', minLength: 1, maxLength: 256 },
+                  minItems: 1,
+                  maxItems: 128,
+                  uniqueItems: true,
+                  description: 'Exact top-level keys or column names that must hold a value in every record of both files, e.g. ["sequence"]. Default: source string keys (JSON/JSONL), all columns (CSV/TSV), or sequence (FASTA)'
+                },
+                minPayloadRatio: {
+                  type: 'number',
+                  minimum: 0,
+                  maximum: 1,
+                  default: 0.5,
+                  description: 'Minimum target/source mean payload bytes per record, for each field and overall. Use 1 when nothing may shrink'
+                },
+                allowRowDelta: {
+                  anyOf: [{ type: 'boolean' }, { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER }],
+                  default: false,
+                  description: 'Record count tolerance: false requires equal counts, N allows a difference of up to N records, true allows any non-empty target'
+                }
+              },
+              required: ['sourcePath', 'targetPath']
+            }
+          },
+          {
             name: 'archive_files',
             description: 'Create archive from files',
             inputSchema: {
@@ -441,6 +476,11 @@ export class FileSystemMCPServer {
             const compareResult = await AdvancedOperations.compareFiles(CompareFilesSchema.parse(args));
             return textResult(name, compareResult);
             }
+
+          case VERIFY_DATASET_TOOL:
+            return datasetIntegrityResult(
+              await DatasetIntegrityOperations.verifyDatasetIntegrity(VerifyDatasetIntegritySchema.parse(args), this.policy)
+            );
           
           case 'archive_files':
             {
@@ -464,6 +504,7 @@ export class FileSystemMCPServer {
             throw new Error(`Unknown tool: ${name}`);
         }
       } catch (error) {
+        if (name === VERIFY_DATASET_TOOL) return datasetIntegrityResult(failedIntegrityReport(error));
         return errorResult(name, error instanceof Error ? error.message : 'Unknown error');
       }
     });

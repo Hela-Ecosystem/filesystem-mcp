@@ -141,6 +141,26 @@ export const CompareFilesSchema = z.object({
   ignoreCase: z.boolean().optional().default(false)
 });
 
+const DatasetPathSchema = z.string()
+  .refine(value => value.trim().length > 0, 'Path is required')
+  .refine(value => !value.includes('\0'), 'Path must not contain NUL');
+
+const DatasetFieldSchema = z.string()
+  .refine(value => value.trim().length > 0, 'Field name must not be blank')
+  .refine(value => !value.includes('\0'), 'Field name must not contain NUL')
+  .refine(value => [...value].length <= 256, 'Field name must be at most 256 characters');
+
+// Unknown keys are stripped, not rejected: hela.pipe injects a `prev` argument into every step after the first.
+export const VerifyDatasetIntegritySchema = z.object({
+  sourcePath: DatasetPathSchema,
+  targetPath: DatasetPathSchema,
+  requiredFields: z.array(DatasetFieldSchema).min(1).max(128)
+    .refine(fields => new Set(fields).size === fields.length, 'Field names must be unique')
+    .optional(),
+  minPayloadRatio: z.number().min(0).max(1).optional().default(0.5),
+  allowRowDelta: z.union([z.boolean(), z.number().int().min(0).max(Number.MAX_SAFE_INTEGER)]).optional().default(false)
+});
+
 export const ArchiveFilesSchema = z.object({
   files: z.array(z.string()).min(1, 'At least one file is required'),
   archivePath: z.string().min(1, 'Archive path is required'),
@@ -167,5 +187,6 @@ export type FindFilesArgs = z.infer<typeof FindFilesSchema>;
 export type SearchInFilesArgs = z.infer<typeof SearchInFilesSchema>;
 export type WatchFileArgs = z.infer<typeof WatchFileSchema>;
 export type CompareFilesArgs = z.infer<typeof CompareFilesSchema>;
+export type VerifyDatasetIntegrityArgs = z.infer<typeof VerifyDatasetIntegritySchema>;
 export type ArchiveFilesArgs = z.infer<typeof ArchiveFilesSchema>;
 export type GetFileInfoArgs = z.infer<typeof GetFileInfoSchema>;
