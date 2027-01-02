@@ -1,4 +1,4 @@
-## [Unreleased]
+## [3.2.0] - 2027-01-02
 
 ### Security
 - HTTP mode requires a bearer token (`HELA_MEMBRANE_HTTP_TOKEN`) on every address except numeric loopback, and refuses to start without one unless `HELA_MEMBRANE_HTTP_ALLOW_INSECURE=true` or `--allow-insecure-http` is given. `Host` and `Origin` are validated on every request. Only `GET /healthz` is open, and it no longer reports the version. (`filesystem-mcp#38`)
