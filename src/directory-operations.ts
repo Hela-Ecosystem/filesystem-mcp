@@ -1,9 +1,10 @@
 import { promises as fs } from 'fs';
 import { join, resolve } from 'path';
-import { globIterate, type GlobOptions } from 'glob';
 import { CreateDirectorySchema, ListDirectorySchema, FindFilesSchema } from './types.js';
 import type { FileInfo, FileOperationResult, CreateDirectoryArgs, ListDirectoryArgs, FindFilesArgs } from './types.js';
 import { FileOperations } from './file-operations.js';
+import { assertContained, loadWorkspacePolicy, type WorkspacePolicy } from './policy.js';
+import { ScanBudget, compilePattern, walkMatches } from './safe-walk.js';
 
 /**
  * Directory operations for the FileSystem MCP Server
@@ -88,55 +89,37 @@ export class DirectoryOperations {
   }
 
   /**
-   * Find files matching a pattern
+   * Find files matching a pattern. Only descendants of the directory can match, and links are never followed.
    */
-  static async findFiles(args: FindFilesArgs): Promise<FileOperationResult> {
+  static async findFiles(args: FindFilesArgs, policy: WorkspacePolicy = loadWorkspacePolicy()): Promise<FileOperationResult> {
     try {
-      const { pattern, directory = '.', includeHidden = false, fileTypes, caseSensitive = false } = FindFilesSchema.parse(args);
-      
+      const { pattern, directory, maxDepth, includeHidden, fileTypes, caseSensitive } = FindFilesSchema.parse(args);
+      const matcher = compilePattern(pattern, { includeHidden, caseSensitive });
       const resolvedDir = resolve(directory);
-      
-      // Build glob options
-      const globOptions: GlobOptions = {
-        cwd: resolvedDir,
-        nodir: fileTypes?.includes('directory') === false,
-        dot: includeHidden,
-        nocase: !caseSensitive
-      };
-      
-      // Use the pattern directly with glob
-      const matches: string[] = [];
-      for await (const match of globIterate(pattern, globOptions)) {
-        matches.push(String(match));
-      }
-      
-      // Get file info for each match
-      const fileInfos: FileInfo[] = [];
-      for (const match of matches) {
-        try {
-          const fullPath = join(resolvedDir, String(match));
-          if ((await fs.lstat(fullPath)).isSymbolicLink()) continue;
-          const result = await FileOperations.getFileInfo({ path: fullPath, followSymlinks: true });
-          if (result.success && result.data) {
-            fileInfos.push(result.data);
-          }
-        } catch {
-          // Skip files that can't be accessed
+      const root = await assertContained(policy, resolvedDir);
+      const budget = new ScanBudget();
+
+      const files: FileInfo[] = [];
+      for await (const entry of walkMatches(root, matcher, policy, budget, maxDepth)) {
+        const info = await FileOperations.getFileInfo({ path: entry.path, followSymlinks: false });
+        if (!info.success || !info.data) {
+          budget.unreadable++;
+          continue;
         }
+        if (fileTypes && !(fileTypes as string[]).includes(info.data.type)) continue;
+        files.push({ ...info.data, path: join(resolvedDir, entry.relative) });
       }
-      
-      // Filter by file types if specified
-      const filteredInfos = fileTypes ? fileInfos.filter(info => fileTypes.includes(info.type as 'file' | 'directory' | 'symlink')) : fileInfos;
-      
+
       return {
         success: true,
-        message: `Found ${filteredInfos.length} files matching pattern`,
+        message: `Found ${files.length} files matching pattern`,
         path: directory,
         data: {
-          files: filteredInfos,
-          count: filteredInfos.length,
+          files,
+          count: files.length,
           pattern,
-          directory: resolvedDir
+          directory: resolvedDir,
+          unreadable: budget.unreadable
         }
       };
     } catch (error) {
@@ -264,7 +247,8 @@ export class DirectoryOperations {
             stats.dirCount++;
             await this.calculateDirectorySize(fullPath, stats);
           } else {
-            const fileStats = await fs.stat(fullPath);
+            // A link counts as itself: its target may lie outside the directory.
+            const fileStats = await fs.lstat(fullPath);
             stats.totalSize += fileStats.size;
             stats.fileCount++;
           }

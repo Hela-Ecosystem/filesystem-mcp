@@ -29,6 +29,8 @@ export interface FileOperationResult<T = unknown> {
   path?: string;
   data?: T;
   error?: string;
+  /** Present when the operation finished but left something out. */
+  status?: 'degraded';
 }
 
 // File watch event interface
@@ -109,7 +111,7 @@ export const ListDirectorySchema = z.object({
 
 export const FindFilesSchema = z.object({
   pattern: z.string().min(1, 'Pattern is required'),
-  directory: z.string().optional().default('.'),
+  directory: z.string().min(1, 'Directory must not be empty').optional().default('.'),
   maxDepth: z.number().int().min(1).optional(),
   includeHidden: z.boolean().optional().default(false),
   fileTypes: z.array(z.enum(['file', 'directory', 'symlink'])).optional(),
@@ -118,8 +120,8 @@ export const FindFilesSchema = z.object({
 
 export const SearchInFilesSchema = z.object({
   pattern: z.string().min(1, 'Search pattern is required'),
-  directory: z.string().optional().default('.'),
-  filePattern: z.string().optional(),
+  directory: z.string().min(1, 'Directory must not be empty').optional().default('.'),
+  filePattern: z.string().min(1, 'File pattern must not be empty').optional(),
   maxDepth: z.number().int().min(1).optional(),
   includeHidden: z.boolean().optional().default(false),
   caseSensitive: z.boolean().optional().default(false),
@@ -162,12 +164,25 @@ export const VerifyDatasetIntegritySchema = z.object({
 });
 
 export const ArchiveFilesSchema = z.object({
-  files: z.array(z.string()).min(1, 'At least one file is required'),
+  files: z.array(z.string().min(1, 'File path must not be empty')).min(1, 'At least one file is required'),
   archivePath: z.string().min(1, 'Archive path is required'),
   format: z.enum(['zip', 'tar', 'gzip']).optional().default('zip'),
   compressionLevel: z.number().int().min(0).max(9).optional().default(6),
   includeHidden: z.boolean().optional().default(false),
   excludePatterns: z.array(z.string()).optional()
+});
+
+export const ExtractArchiveSchema = z.object({
+  archivePath: z.string().min(1, 'Archive path is required'),
+  destination: z.string().min(1, 'Destination is required')
+});
+
+export const StopWatchingSchema = z.object({
+  path: z.string().min(1, 'Path is required')
+});
+
+export const DirectorySizeSchema = z.object({
+  path: z.string().min(1, 'Path is required')
 });
 
 export const GetFileInfoSchema = z.object({

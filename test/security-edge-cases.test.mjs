@@ -119,7 +119,7 @@ test('listing an allowed root does not disclose entries reached through symlinks
   });
 });
 
-test('archive extraction currently expands beyond any configured size limit', async () => {
+test('archive extraction within the size limits round-trips highly compressible content', async () => {
   await withTempDir(async base => {
     const root = join(base, 'allowed');
     await fs.mkdir(root);

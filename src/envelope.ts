@@ -93,14 +93,14 @@ function baseExecution(toolName: string): HelaExecutionMeta {
   };
 }
 
-export function wrapResult<T>(toolName: string, data: T, summary?: string): HelaResult<T> {
+export function wrapResult<T>(toolName: string, data: T, summary?: string, warnings: string[] = []): HelaResult<T> {
   return {
     ok: true,
     summary: summary || `${toolName} ok`,
     data,
     artifacts: [],
     provenance: [],
-    warnings: [],
+    warnings,
     sideEffects: TOOL_SIDE_EFFECTS[toolName] || [],
     execution: baseExecution(toolName),
     redaction: { applied: false, fields: [] },
@@ -130,9 +130,9 @@ function textBlock(text: string): { content: Array<{ type: string; text: string 
  * MCP tool-result responder. Envelope off (default): legacy raw JSON text,
  * byte-identical to the pre-C1 call sites (`JSON.stringify(payload, null, 2)`).
  */
-export function textResult<T>(toolName: string, data: T, summary?: string) {
+export function textResult<T>(toolName: string, data: T, summary?: string, warnings: string[] = []) {
   if (!isEnvelopeEnabled()) return textBlock(JSON.stringify(data, null, 2));
-  return textBlock(JSON.stringify(wrapResult(toolName, data, summary), null, 2));
+  return textBlock(JSON.stringify(wrapResult(toolName, data, summary, warnings), null, 2));
 }
 
 /**
