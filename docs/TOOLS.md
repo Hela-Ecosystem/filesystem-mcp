@@ -26,7 +26,7 @@ Delete file or directory
 
 ## `extract_archive`
 
-Extract archive to destination. Reports extracted and skipped entries; path-traversal entries are rejected and listed with a reason.
+Extract a ZIP archive to destination. Reports extracted and skipped entries; unsafe entries (path traversal, links, special files) and entries whose file already exists are skipped with a reason, and status is then 'degraded'.
 
 ## `find_files`
 

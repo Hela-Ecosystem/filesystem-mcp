@@ -1,14 +1,14 @@
 import { promises as fs } from 'fs';
-import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'path';
-import { createWriteStream } from 'fs';
-import { pipeline } from 'stream/promises';
-import { globIterate, type GlobOptions } from 'glob';
+import { basename, extname, join, resolve } from 'path';
 import type { Stats } from 'fs';
 import archiver from 'archiver';
 import chokidar from 'chokidar';
-import { SearchInFilesSchema, WatchFileSchema, CompareFilesSchema, ArchiveFilesSchema } from './types.js';
+import { SearchInFilesSchema, WatchFileSchema, CompareFilesSchema, ArchiveFilesSchema, ExtractArchiveSchema } from './types.js';
 import type { FileOperationResult, SearchInFilesArgs, WatchFileArgs, CompareFilesArgs, ArchiveFilesArgs, SearchResult, FileWatchEvent } from './types.js';
 import { FileOperations } from './file-operations.js';
+import { assertContained, loadWorkspacePolicy, scanRoots, type WorkspacePolicy } from './policy.js';
+import { RESOURCE_SCAN_LIMITS, ScanBudget, compilePattern, readRegularFile, walkMatches, type ScanLimits } from './safe-walk.js';
+import { EXTRACTION_LIMITS, extractZip, type ExtractionLimits } from './zip-extraction.js';
 
 /**
  * Advanced operations for the FileSystem MCP Server
@@ -20,105 +20,23 @@ export class AdvancedOperations {
   /**
    * Search for text patterns in files
    */
-  static async searchInFiles(args: SearchInFilesArgs): Promise<FileOperationResult> {
+  static async searchInFiles(args: SearchInFilesArgs, policy: WorkspacePolicy = loadWorkspacePolicy()): Promise<FileOperationResult> {
     try {
-      const {
-        pattern,
-        directory = '.',
-        filePattern,
-        maxDepth,
-        includeHidden = false,
-        caseSensitive = false,
-        wholeWord = false,
-        contextLines = 2
-      } = SearchInFilesSchema.parse(args);
-
-      const resolvedDir = resolve(directory);
-      const results: SearchResult[] = [];
-
-      // Build file pattern for glob
-      const searchPattern = filePattern || '**/*';
-      const globOptions: GlobOptions = {
-        cwd: resolvedDir,
-        dot: includeHidden,
-        nocase: !caseSensitive
-      };
-
-      let globPattern = searchPattern;
-      if (maxDepth !== undefined) {
-        const depthPattern = maxDepth === 1 ? '' : '/*'.repeat(maxDepth - 1);
-        globPattern = join(searchPattern, depthPattern);
-      }
-
-      const files: string[] = [];
-      for await (const file of globIterate(globPattern, globOptions)) {
-        files.push(String(file));
-      }
-
-      // Create regex pattern
-      let regexPattern = pattern;
-      if (wholeWord) {
-        regexPattern = `\\b${regexPattern}\\b`;
-      }
-      const flags = caseSensitive ? 'g' : 'gi';
-      const regex = new RegExp(regexPattern, flags);
-
-      // Search in each file
-      for (const file of files) {
-        try {
-          const fullPath = join(resolvedDir, String(file));
-          if ((await fs.lstat(fullPath)).isSymbolicLink()) continue;
-          const fileInfo = await FileOperations.getFileInfo({ path: fullPath, followSymlinks: true });
-          
-          if (!fileInfo.success || !fileInfo.data?.isFile) {
-            continue;
-          }
-
-          const content = await fs.readFile(fullPath, 'utf8');
-          const lines = content.split('\n');
-          const matches: SearchResult['matches'] = [];
-
-          // Search for matches
-          for (let i = 0; i < lines.length; i++) {
-            const line = lines[i];
-            if (!line) continue;
-            let match: RegExpExecArray | null;
-            while ((match = regex.exec(line)) !== null) {
-              const startLine = Math.max(0, i - contextLines);
-              const endLine = Math.min(lines.length - 1, i + contextLines);
-              const context = lines.slice(startLine, endLine + 1).join('\n');
-
-              matches.push({
-                line: i + 1,
-                column: match.index + 1,
-                text: match[0],
-                context: context
-              });
-            }
-            regex.lastIndex = 0; // Reset regex for next line
-          }
-
-          if (matches.length > 0) {
-            results.push({
-              path: fullPath,
-              matches,
-              fileInfo: fileInfo.data
-            });
-          }
-        } catch {
-          // Skip files that can't be read
-        }
-      }
+      const parsed = SearchInFilesSchema.parse(args);
+      const resolvedDir = resolve(parsed.directory);
+      const budget = new ScanBudget();
+      const results = await this.searchTrees([resolvedDir], parsed, policy, budget);
 
       return {
         success: true,
         message: `Search completed: ${results.length} files with matches`,
-        path: directory,
+        path: parsed.directory,
         data: {
           results,
           totalMatches: results.reduce((sum, result) => sum + result.matches.length, 0),
-          pattern,
-          directory: resolvedDir
+          pattern: parsed.pattern,
+          directory: resolvedDir,
+          unreadable: budget.unreadable
         }
       };
     } catch (error) {
@@ -129,6 +47,111 @@ export class AdvancedOperations {
         error: error instanceof Error ? error.message : 'Unknown error'
       };
     }
+  }
+
+  /**
+   * Search every directory the policy allows, within fixed limits. Backs the search resource, which a client can
+   * read without choosing a directory.
+   */
+  static async searchWorkspace(
+    query: string,
+    policy: WorkspacePolicy,
+    limits: ScanLimits = RESOURCE_SCAN_LIMITS,
+  ): Promise<FileOperationResult> {
+    try {
+      const parsed = SearchInFilesSchema.parse({ pattern: query });
+      const directories = await scanRoots(policy);
+      const budget = new ScanBudget(limits);
+      const results = await this.searchTrees(directories, parsed, policy, budget);
+      const partial = budget.limitReached !== undefined || budget.oversized > 0 || budget.unreadable > 0;
+
+      return {
+        success: true,
+        message: `Search ${partial ? 'stopped early or skipped files' : 'completed'}: ${results.length} files with matches`,
+        ...(partial ? { status: 'degraded' as const } : {}),
+        data: {
+          results,
+          totalMatches: results.reduce((sum, result) => sum + result.matches.length, 0),
+          pattern: query,
+          directories,
+          partial,
+          ...(budget.limitReached ? { limitReached: budget.limitReached } : {}),
+          skipped: { unreadable: budget.unreadable, oversized: budget.oversized },
+          limits
+        }
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      return { success: false, message: `Failed to search in files: ${message}`, error: message };
+    }
+  }
+
+  private static async searchTrees(
+    directories: string[],
+    args: SearchInFilesArgs,
+    policy: WorkspacePolicy,
+    budget: ScanBudget,
+  ): Promise<SearchResult[]> {
+    const { pattern, filePattern = '**/*', maxDepth, includeHidden, caseSensitive, wholeWord, contextLines } = args;
+    const regex = new RegExp(wholeWord ? `\\b${pattern}\\b` : pattern, caseSensitive ? 'g' : 'gi');
+    const matcher = compilePattern(filePattern, { includeHidden, caseSensitive });
+    const results: SearchResult[] = [];
+
+    for (const directory of directories) {
+      const root = await assertContained(policy, directory);
+      for await (const entry of walkMatches(root, matcher, policy, budget, maxDepth)) {
+        if (entry.isDirectory) continue;
+        let content: string | undefined;
+        try {
+          content = await readRegularFile(entry.path, budget.limits.fileBytes);
+        } catch {
+          budget.unreadable++;
+          continue;
+        }
+        if (content === undefined) {
+          budget.oversized++;
+          continue;
+        }
+        const matches = this.matchLines(content.split('\n'), regex, contextLines, budget);
+        if (matches.length > 0) {
+          const info = await FileOperations.getFileInfo({ path: entry.path, followSymlinks: false });
+          if (!info.success || !info.data) budget.unreadable++;
+          else if (budget.spend('files')) {
+            const path = join(directory, entry.relative);
+            results.push({ path, matches, fileInfo: { ...info.data, path } });
+          }
+        }
+        if (budget.expired()) return results;
+      }
+      if (budget.expired()) break;
+    }
+    return results;
+  }
+
+  private static matchLines(lines: string[], regex: RegExp, contextLines: number, budget: ScanBudget): SearchResult['matches'] {
+    const matches: SearchResult['matches'] = [];
+    for (const [index, line] of lines.entries()) {
+      if (!line) continue;
+      if (budget.expired()) break;
+      regex.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = regex.exec(line)) !== null) {
+        // An empty match does not advance lastIndex by itself.
+        if (match[0] === '') regex.lastIndex++;
+        const found = {
+          line: index + 1,
+          column: match.index + 1,
+          text: match[0],
+          context: lines.slice(Math.max(0, index - contextLines), index + contextLines + 1).join('\n')
+        };
+        const indentationAllowance = 200;
+        if (!budget.spend('matches')
+          || (budget.limits.responseBytes !== Infinity
+            && !budget.spend('responseBytes', Buffer.byteLength(JSON.stringify(found)) + indentationAllowance))) return matches;
+        matches.push(found);
+      }
+    }
+    return matches;
   }
 
   /**
@@ -442,50 +465,26 @@ export class AdvancedOperations {
   }
 
   /**
-   * Extract archive
+   * Extract a ZIP archive into a directory
    */
-  static async extractArchive(archivePath: string, destination: string): Promise<FileOperationResult> {
+  static async extractArchive(
+    archivePath: string,
+    destination: string,
+    policy: WorkspacePolicy = loadWorkspacePolicy(),
+    limits: ExtractionLimits = EXTRACTION_LIMITS,
+  ): Promise<FileOperationResult> {
     try {
-      await fs.access(archivePath);
-      await fs.mkdir(destination, { recursive: true });
-
-      const unzipper = await import('unzipper');
-      const directory = await unzipper.Open.file(archivePath);
-      const root = resolve(destination);
-      const rootPrefix = root.endsWith(sep) ? root : root + sep;
-
-      const entries: string[] = [];
-      const skipped: Array<{ entry: string; reason: string }> = [];
-
-      for (const entry of directory.files as any[]) {
-        const entryPath: string = entry.path;
-        const target = resolve(root, entryPath);
-        const contained = target === root || target.startsWith(rootPrefix);
-
-        // Reject traversal explicitly. The library used to drop these silently, so the
-        // caller was told "success" about a partial extraction and the archive's
-        // suspicious content was never surfaced (filesystem-mcp#26).
-        if (isAbsolute(entryPath) || !contained) {
-          skipped.push({ entry: entryPath, reason: 'path traversal' });
-          continue;
-        }
-
-        if (entry.type === 'Directory') {
-          await fs.mkdir(target, { recursive: true });
-          continue;
-        }
-
-        await fs.mkdir(dirname(target), { recursive: true });
-        await pipeline(entry.stream(), createWriteStream(target));
-        entries.push(entryPath);
-      }
+      const args = ExtractArchiveSchema.parse({ archivePath, destination });
+      const { entries, skipped } = await extractZip(args.archivePath, args.destination, policy, limits);
+      const nothingExtracted = entries.length === 0 && skipped.length > 0;
+      const reasons = `${skipped.length} entr${skipped.length === 1 ? 'y' : 'ies'} skipped`;
 
       return {
-        success: true,
-        message: skipped.length
-          ? `Archive extracted with ${skipped.length} entr${skipped.length === 1 ? 'y' : 'ies'} skipped`
-          : 'Archive extracted successfully',
+        success: !nothingExtracted,
+        message: skipped.length ? `Archive extracted with ${reasons}` : 'Archive extracted successfully',
         path: destination,
+        ...(skipped.length ? { status: 'degraded' as const } : {}),
+        ...(nothingExtracted ? { error: `No entry could be extracted: ${reasons} (${skipped[0]?.reason})` } : {}),
         data: {
           archivePath,
           destination,

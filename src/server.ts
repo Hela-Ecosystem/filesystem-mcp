@@ -1,3 +1,5 @@
+import { promises as fs } from 'fs';
+import type { z } from 'zod';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -10,7 +12,7 @@ import {
 import { FileOperations } from './file-operations.js';
 import { DirectoryOperations } from './directory-operations.js';
 import { AdvancedOperations } from './advanced-operations.js';
-import { loadWorkspacePolicy, policyCheck, type WorkspacePolicy } from './policy.js';
+import { assertContained, loadWorkspacePolicy, policyCheck, scanRoots, type WorkspacePolicy } from './policy.js';
 import { textResult, errorResult, datasetIntegrityResult } from './envelope.js';
 import { DatasetIntegrityOperations, VERIFY_DATASET_TOOL, failedIntegrityReport } from './dataset-integrity.js';
 import { HttpAdapter } from './http-adapter.js';
@@ -47,7 +49,10 @@ import {
   CompareFilesSchema,
   VerifyDatasetIntegritySchema,
   ArchiveFilesSchema,
-  GetFileInfoSchema
+  GetFileInfoSchema,
+  ExtractArchiveSchema,
+  StopWatchingSchema,
+  DirectorySizeSchema
 } from './types.js';
 
 /**
@@ -60,6 +65,7 @@ export class FileSystemMCPServer {
   private cache: Map<string, { data: Record<string, unknown>; timestamp: number; ttl: number }> = new Map();
   private readonly DEFAULT_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
   private readonly FILE_WATCH_CACHE_TTL = 30 * 1000; // 30 seconds for watch status
+  private readonly MAX_CACHE_ENTRIES = 100;
   private httpAdapter?: HttpAdapter;
 
   constructor() {
@@ -86,10 +92,6 @@ export class FileSystemMCPServer {
     return server;
   }
 
-  private getCacheKey(type: string, params: unknown): string {
-    return `${type}:${JSON.stringify(params)}`;
-  }
-
   private getCachedData(key: string): Record<string, unknown> | null {
     const cached = this.cache.get(key);
     if (!cached) return null;
@@ -103,6 +105,11 @@ export class FileSystemMCPServer {
   }
 
   private setCachedData(key: string, data: Record<string, unknown>, ttl: number = this.DEFAULT_CACHE_TTL): void {
+    while (this.cache.size >= this.MAX_CACHE_ENTRIES) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest === undefined) break;
+      this.cache.delete(oldest);
+    }
     this.cache.set(key, {
       data,
       timestamp: Date.now(),
@@ -367,7 +374,7 @@ export class FileSystemMCPServer {
           },
           {
             name: 'extract_archive',
-            description: 'Extract archive to destination. Reports extracted and skipped entries; path-traversal entries are rejected and listed with a reason.',
+            description: "Extract a ZIP archive to destination. Reports extracted and skipped entries; unsafe entries (path traversal, links, special files) and entries whose file already exists are skipped with a reason, and status is then 'degraded'.",
             inputSchema: {
               type: 'object',
               properties: {
@@ -397,106 +404,109 @@ export class FileSystemMCPServer {
       const { name, arguments: args } = request.params;
 
       try {
-        await policyCheck(this.policy, name, (args || {}) as Record<string, unknown>);
+        // Defaults are applied before the policy check, and the checked object is the one that runs.
+        const checked = <S extends z.ZodType<Record<string, unknown>>>(schema: S): Promise<z.output<S>> =>
+          policyCheck(this.policy, name, schema.parse(args ?? {}));
         switch (name) {
           case 'read_file':
             {
-            const readResult = await FileOperations.readFile(ReadFileSchema.parse(args));
+            const readResult = await FileOperations.readFile(await checked(ReadFileSchema));
             return textResult(name, readResult);
             }
           
           case 'write_file':
             {
-            const writeResult = await FileOperations.writeFile(WriteFileSchema.parse(args));
+            const writeResult = await FileOperations.writeFile(await checked(WriteFileSchema));
             return textResult(name, writeResult);
             }
           
           case 'copy_file':
             {
-            const copyResult = await FileOperations.copyFile(CopyFileSchema.parse(args));
+            const copyResult = await FileOperations.copyFile(await checked(CopyFileSchema));
             return textResult(name, copyResult);
             }
           
           case 'move_file':
             {
-            const moveResult = await FileOperations.moveFile(MoveFileSchema.parse(args));
+            const moveResult = await FileOperations.moveFile(await checked(MoveFileSchema));
             return textResult(name, moveResult);
             }
           
           case 'delete_file':
             {
-            const deleteResult = await FileOperations.deleteFile(DeleteFileSchema.parse(args));
+            const deleteResult = await FileOperations.deleteFile(await checked(DeleteFileSchema));
             return textResult(name, deleteResult);
             }
           
           case 'get_file_info':
             {
-            const infoResult = await FileOperations.getFileInfo(GetFileInfoSchema.parse(args));
+            const infoResult = await FileOperations.getFileInfo(await checked(GetFileInfoSchema));
             return textResult(name, infoResult);
             }
           
           case 'create_directory':
             {
-            const createDirResult = await DirectoryOperations.createDirectory(CreateDirectorySchema.parse(args));
+            const createDirResult = await DirectoryOperations.createDirectory(await checked(CreateDirectorySchema));
             return textResult(name, createDirResult);
             }
           
           case 'list_directory':
             {
-            const listResult = await DirectoryOperations.listDirectory(ListDirectorySchema.parse(args));
+            const listResult = await DirectoryOperations.listDirectory(await checked(ListDirectorySchema));
             return textResult(name, listResult);
             }
           
           case 'find_files':
             {
-            const findResult = await DirectoryOperations.findFiles(FindFilesSchema.parse(args));
+            const findResult = await DirectoryOperations.findFiles(await checked(FindFilesSchema), this.policy);
             return textResult(name, findResult);
             }
           
           case 'search_in_files':
             {
-            const searchResult = await AdvancedOperations.searchInFiles(SearchInFilesSchema.parse(args));
+            const searchResult = await AdvancedOperations.searchInFiles(await checked(SearchInFilesSchema), this.policy);
             return textResult(name, searchResult);
             }
           
           case 'watch_file':
             {
-            const watchResult = await AdvancedOperations.watchFile(WatchFileSchema.parse(args));
+            const watchResult = await AdvancedOperations.watchFile(await checked(WatchFileSchema));
             return textResult(name, watchResult);
             }
           
           case 'stop_watching':
             {
-            const stopWatchResult = await AdvancedOperations.stopWatching(args?.['path'] as string);
+            const stopWatchResult = await AdvancedOperations.stopWatching((await checked(StopWatchingSchema)).path);
             return textResult(name, stopWatchResult);
             }
           
           case 'compare_files':
             {
-            const compareResult = await AdvancedOperations.compareFiles(CompareFilesSchema.parse(args));
+            const compareResult = await AdvancedOperations.compareFiles(await checked(CompareFilesSchema));
             return textResult(name, compareResult);
             }
 
           case VERIFY_DATASET_TOOL:
             return datasetIntegrityResult(
-              await DatasetIntegrityOperations.verifyDatasetIntegrity(VerifyDatasetIntegritySchema.parse(args), this.policy)
+              await DatasetIntegrityOperations.verifyDatasetIntegrity(await checked(VerifyDatasetIntegritySchema), this.policy)
             );
           
           case 'archive_files':
             {
-            const archiveResult = await AdvancedOperations.archiveFiles(ArchiveFilesSchema.parse(args));
+            const archiveResult = await AdvancedOperations.archiveFiles(await checked(ArchiveFilesSchema));
             return textResult(name, archiveResult);
             }
           
           case 'extract_archive':
             {
-            const extractResult = await AdvancedOperations.extractArchive(args?.['archivePath'] as string, args?.['destination'] as string);
-            return textResult(name, extractResult);
+            const { archivePath, destination } = await checked(ExtractArchiveSchema);
+            const extractResult = await AdvancedOperations.extractArchive(archivePath, destination, this.policy);
+            return textResult(name, extractResult, undefined, extractResult.status === 'degraded' ? [extractResult.message] : []);
             }
           
           case 'get_directory_size':
             {
-            const sizeResult = await DirectoryOperations.getDirectorySize(args?.['path'] as string);
+            const sizeResult = await DirectoryOperations.getDirectorySize((await checked(DirectorySizeSchema)).path);
             return textResult(name, sizeResult);
             }
           
@@ -528,7 +538,7 @@ export class FileSystemMCPServer {
       {
         uri: "file://search/cache/{query}",
         name: "File Search Results Cache",
-        description: "Cached results from file content and pattern searches across the filesystem",
+        description: "Cached results from a file content search across the allowed workspace roots, or the working directory when none are set. Bounded in files, matches, size and time; partial results are marked",
         mimeType: "application/json",
       },
       {
@@ -571,228 +581,61 @@ export class FileSystemMCPServer {
       const { uri } = request.params;
 
       try {
-        // Handle file/directory metadata cache
         if (uri.startsWith("file://metadata/")) {
-          const path = decodeURIComponent(uri.replace("file://metadata/", ""));
-          const cacheKey = this.getCacheKey('metadata', { path });
-
-          let data = this.getCachedData(cacheKey);
-          if (!data) {
-            // Get fresh metadata
-            const metadata = await FileOperations.getFileInfo({ path, followSymlinks: true });
-            data = {
-              path,
-              metadata,
-              cached: false,
-              timestamp: new Date().toISOString(),
-            };
-            this.setCachedData(cacheKey, data);
-          } else {
-            data['cached'] = true;
-          }
-
-          return {
-            contents: [
-              {
-                uri,
-                mimeType: "application/json",
-                text: JSON.stringify(data, null, 2),
-              },
-            ],
-          };
+          const { path, target, identity } = await this.resourcePath(uri, "file://metadata/");
+          return await this.cachedResource(uri, ['metadata', path, ...identity], async () => ({
+            path,
+            metadata: await FileOperations.getFileInfo({ path: target, followSymlinks: true }),
+          }));
         }
 
-        // Handle directory contents cache
         if (uri.startsWith("file://directory/")) {
-          const path = decodeURIComponent(uri.replace("file://directory/", ""));
-          const cacheKey = this.getCacheKey('directory', { path });
-
-          let data = this.getCachedData(cacheKey);
-          if (!data) {
-            // Get fresh directory listing
-            const contents = await DirectoryOperations.listDirectory({ path, recursive: false, includeHidden: false });
-            data = {
-              path,
-              contents,
-              cached: false,
-              timestamp: new Date().toISOString(),
-            };
-            this.setCachedData(cacheKey, data);
-          } else {
-            data['cached'] = true;
-          }
-
-          return {
-            contents: [
-              {
-                uri,
-                mimeType: "application/json",
-                text: JSON.stringify(data, null, 2),
-              },
-            ],
-          };
+          const { path, target, identity } = await this.resourcePath(uri, "file://directory/");
+          return await this.cachedResource(uri, ['directory', path, ...identity], async () => ({
+            path,
+            contents: await DirectoryOperations.listDirectory({ path: target, recursive: false, includeHidden: false }),
+          }));
         }
 
-        // Handle search results cache
         if (uri.startsWith("file://search/cache/")) {
-          const query = decodeURIComponent(uri.replace("file://search/cache/", ""));
-          const cacheKey = this.getCacheKey('search_cache', { query });
-
-          let data = this.getCachedData(cacheKey);
-          if (!data) {
-            // Perform fresh search (simplified - would need to parse query)
-            const searchResults = await AdvancedOperations.searchInFiles({
-              pattern: query,
-              directory: "/",
-              includeHidden: false,
-              caseSensitive: false,
-              wholeWord: false,
-              contextLines: 2
-            });
-            data = {
-              query,
-              results: searchResults,
-              cached: false,
-              timestamp: new Date().toISOString(),
-            };
-            this.setCachedData(cacheKey, data);
-          } else {
-            data['cached'] = true;
-          }
-
-          return {
-            contents: [
-              {
-                uri,
-                mimeType: "application/json",
-                text: JSON.stringify(data, null, 2),
-              },
-            ],
-          };
+          const query = this.decodeResourcePayload(uri, "file://search/cache/");
+          const roots = await scanRoots(this.policy);
+          return await this.cachedResource(uri, ['search_cache', query, ...roots], async () => ({
+            query,
+            results: await AdvancedOperations.searchWorkspace(query, this.policy),
+          }));
         }
 
-        // Handle file watch status
+        // Simplified: reports no live watcher state, but only for paths the policy allows.
         if (uri.startsWith("file://watch/status/")) {
-          const path = decodeURIComponent(uri.replace("file://watch/status/", ""));
-          const cacheKey = this.getCacheKey('watch_status', { path });
-
-          let data = this.getCachedData(cacheKey);
-          if (!data) {
-            // Get current watch status (simplified - would need watch manager)
-            data = {
-              path,
-              isWatching: false, // Would need to check actual watch status
-              lastEvents: [],
-              cached: false,
-              timestamp: new Date().toISOString(),
-            };
-            this.setCachedData(cacheKey, data, this.FILE_WATCH_CACHE_TTL);
-          } else {
-            data['cached'] = true;
-          }
-
-          return {
-            contents: [
-              {
-                uri,
-                mimeType: "application/json",
-                text: JSON.stringify(data, null, 2),
-              },
-            ],
-          };
+          const { path, identity } = await this.resourcePath(uri, "file://watch/status/");
+          return await this.cachedResource(uri, ['watch_status', path, ...identity], async () => ({
+            path,
+            isWatching: false,
+            lastEvents: [],
+          }), this.FILE_WATCH_CACHE_TTL);
         }
 
-        // Handle recently accessed files
+        // Simplified: access tracking does not exist, so the list is always empty.
         if (uri.startsWith("file://recent/")) {
-          const type = uri.replace("file://recent/", "");
-          const cacheKey = this.getCacheKey('recent_files', { type });
-
-          let data = this.getCachedData(cacheKey);
-          if (!data) {
-            // Get recent files (simplified - would need access tracking)
-            data = {
-              type,
-              files: [], // Would need to track actual recent files
-              count: 0,
-              cached: false,
-              timestamp: new Date().toISOString(),
-            };
-            this.setCachedData(cacheKey, data);
-          } else {
-            data['cached'] = true;
-          }
-
-          return {
-            contents: [
-              {
-                uri,
-                mimeType: "application/json",
-                text: JSON.stringify(data, null, 2),
-              },
-            ],
-          };
+          const type = uri.slice("file://recent/".length);
+          return await this.cachedResource(uri, ['recent_files', type], async () => ({ type, files: [], count: 0 }));
         }
 
-        // Handle directory tree structure
         if (uri.startsWith("file://structure/")) {
-          const path = decodeURIComponent(uri.replace("file://structure/", ""));
-          const cacheKey = this.getCacheKey('directory_structure', { path });
-
-          let data = this.getCachedData(cacheKey);
-          if (!data) {
-            // Generate directory tree (simplified)
-            const structure = await this.getDirectoryStructure(path);
-            data = {
-              path,
-              structure,
-              cached: false,
-              timestamp: new Date().toISOString(),
-            };
-            this.setCachedData(cacheKey, data);
-          } else {
-            data['cached'] = true;
-          }
-
-          return {
-            contents: [
-              {
-                uri,
-                mimeType: "application/json",
-                text: JSON.stringify(data, null, 2),
-              },
-            ],
-          };
+          const { path, target, identity } = await this.resourcePath(uri, "file://structure/");
+          return await this.cachedResource(uri, ['directory_structure', path, ...identity], async () => ({
+            path,
+            structure: await this.getDirectoryStructure(target),
+          }));
         }
 
-        // Handle file content preview
         if (uri.startsWith("file://content/preview/")) {
-          const path = decodeURIComponent(uri.replace("file://content/preview/", ""));
-          const cacheKey = this.getCacheKey('content_preview', { path });
-
-          let data = this.getCachedData(cacheKey);
-          if (!data) {
-            // Get file preview
-            const preview = await this.getFilePreview(path);
-            data = {
-              path,
-              preview,
-              cached: false,
-              timestamp: new Date().toISOString(),
-            };
-            this.setCachedData(cacheKey, data);
-          } else {
-            data['cached'] = true;
-          }
-
-          return {
-            contents: [
-              {
-                uri,
-                mimeType: "application/json",
-                text: JSON.stringify(data, null, 2),
-              },
-            ],
-          };
+          const { path, target, identity } = await this.resourcePath(uri, "file://content/preview/");
+          return await this.cachedResource(uri, ['content_preview', path, ...identity], async () => ({
+            path,
+            preview: await this.getFilePreview(target),
+          }));
         }
 
         throw new Error(`Unknown resource: ${uri}`);
@@ -800,6 +643,50 @@ export class FileSystemMCPServer {
         throw new Error(`Failed to read resource ${uri}: ${error instanceof Error ? error.message : String(error)}`);
       }
     });
+  }
+
+  /** Payload after an exact resource prefix, percent-decoded once. */
+  private decodeResourcePayload(uri: string, prefix: string): string {
+    let payload: string;
+    try {
+      payload = decodeURIComponent(uri.slice(prefix.length));
+    } catch {
+      throw new Error('Malformed percent-encoding in resource URI');
+    }
+    if (!payload || payload.includes('\0')) throw new Error('Resource URI payload is empty or contains NUL');
+    return payload;
+  }
+
+  /**
+   * Authorizes a path resource. This runs on every read, before the cache is consulted; `identity` belongs in the
+   * cache key, so a path that now leads to another file never returns the earlier file's data.
+   */
+  private async resourcePath(uri: string, prefix: string): Promise<{ path: string; target: string; identity: string[] }> {
+    if (/[?#]/.test(uri)) throw new Error('Resource URI must not contain a query or fragment; percent-encode the path');
+    const path = this.decodeResourcePayload(uri, prefix);
+    const canonical = await assertContained(this.policy, path);
+    const stats = await fs.stat(canonical).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    return {
+      path,
+      target: this.policy.enforced ? canonical : path,
+      identity: [canonical, stats ? `${stats.dev}:${stats.ino}` : 'missing', ...this.policy.roots],
+    };
+  }
+
+  private async cachedResource(
+    uri: string,
+    key: string[],
+    load: () => Promise<Record<string, unknown>>,
+    ttl: number = this.DEFAULT_CACHE_TTL,
+  ): Promise<{ contents: Array<{ uri: string; mimeType: string; text: string }> }> {
+    const cacheKey = JSON.stringify(key);
+    const hit = this.getCachedData(cacheKey);
+    const data = hit ? { ...hit, cached: true } : { ...await load(), cached: false, timestamp: new Date().toISOString() };
+    if (!hit) this.setCachedData(cacheKey, data, ttl);
+    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(data, null, 2) }] };
   }
 
   private async getDirectoryStructure(path: string): Promise<DirectoryStructure> {
@@ -979,7 +866,7 @@ export class FileSystemMCPServer {
     });
   }
 
-  async run(options: { transport?: 'stdio' | 'http'; port?: number; host?: string } = {}): Promise<void> {
+  async run(options: { transport?: 'stdio' | 'http'; port?: number; host?: string; allowInsecureHttp?: boolean } = {}): Promise<void> {
     const envTransport = process.env['MCP_TRANSPORT'];
     const transportMode = options.transport || (envTransport === 'http' ? 'http' : 'stdio');
     if (transportMode === 'http') {
@@ -987,7 +874,11 @@ export class FileSystemMCPServer {
       const envHost = process.env['HOST'];
       const port = options.port ?? (envPort ? parseInt(envPort, 10) : 8013);
       const host = options.host ?? envHost ?? '0.0.0.0';
-      this.httpAdapter = new HttpAdapter(() => this.createMcpServer(), { port, host });
+      this.httpAdapter = new HttpAdapter(() => this.createMcpServer(), {
+        port,
+        host,
+        ...(options.allowInsecureHttp ? { security: { allowInsecure: true } } : {}),
+      });
       await this.httpAdapter.start();
     } else {
       const transport = new StdioServerTransport();

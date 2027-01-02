@@ -9,8 +9,15 @@ import { FileSystemMCPServer } from './server.js';
  * It includes file operations, directory management, file watching, search, and archiving.
  */
 
-function parseArgs(args: string[]): { transport?: 'stdio' | 'http'; port?: number; host?: string } {
-  const options: { transport?: 'stdio' | 'http'; port?: number; host?: string } = {};
+interface CliOptions {
+  transport?: 'stdio' | 'http';
+  port?: number;
+  host?: string;
+  allowInsecureHttp?: boolean;
+}
+
+function parseArgs(args: string[]): CliOptions {
+  const options: CliOptions = {};
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -33,6 +40,8 @@ function parseArgs(args: string[]): { transport?: 'stdio' | 'http'; port?: numbe
     } else if (arg.startsWith('--host=')) {
       const val = arg.split('=')[1];
       if (val) options.host = val;
+    } else if (arg === '--allow-insecure-http') {
+      options.allowInsecureHttp = true;
     }
   }
 

@@ -1,3 +1,22 @@
+## [Unreleased]
+
+### Security
+- HTTP mode requires a bearer token (`HELA_MEMBRANE_HTTP_TOKEN`) on every address except numeric loopback, and refuses to start without one unless `HELA_MEMBRANE_HTTP_ALLOW_INSECURE=true` or `--allow-insecure-http` is given. `Host` and `Origin` are validated on every request. Only `GET /healthz` is open, and it no longer reports the version. (`filesystem-mcp#38`)
+- `HELA_ALLOWED_ROOTS` covers resources, cached resource data, glob patterns, an omitted `directory`, archive extraction and paths with `..` after a symbolic link. (`filesystem-mcp#37`)
+- `extract_archive` refuses links, special files and ambiguous names, never writes through an existing link, and has entry and size limits.
+
+### Changed
+- **Breaking for HTTP deployments:** set a token before upgrading. `--host localhost` counts as a network address; use `127.0.0.1`. DNS names, proxies and mapped ports need `HELA_MEMBRANE_HTTP_ALLOWED_HOSTS`. Request bodies are limited to 1 MiB (`HELA_MEMBRANE_HTTP_MAX_BODY_BYTES`).
+- A workspace root that is missing or not a directory, or a value that names no root, stops the server instead of being ignored.
+- `extract_archive` skips files that already exist instead of overwriting them, and fails when nothing could be extracted. Results with skipped entries carry `status: "degraded"`.
+- `find_files` and `search_in_files` reject absolute patterns and `..`, never follow links in a pattern, and report `unreadable` entries. `maxDepth` now limits the depth; `find_files` ignored it, and `search_in_files` treated it as a minimum.
+- The `file://search/cache/{query}` resource searches the workspace roots, or the working directory without roots, instead of `/`. It is bounded and marks partial results.
+- `get_directory_size` counts a symbolic link as itself rather than its target.
+- `minimatch` replaces `glob` as a direct dependency.
+
+### Fixed
+- A search pattern that can match the empty string no longer hangs the server.
+
 ## [3.1.0] - 2027-01-02
 
 ### Added

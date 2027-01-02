@@ -1,82 +1,115 @@
-import { promises as fs } from 'fs';
-import { basename, isAbsolute, resolve, sep } from 'path';
+import { promises as fs, realpathSync, statSync } from 'fs';
+import { basename, dirname, resolve, sep } from 'path';
 
 /**
  * Membrane workspace policy (P0-A1).
  *
- * Opt-in root containment for filesystem tools. When neither
+ * Opt-in root containment for filesystem tools and resources. When neither
  * HELA_ALLOWED_ROOTS nor ALLOWED_ROOTS is set, the server keeps its
  * historical full-access behavior (solo-operator default) and logs that
- * fact once at startup. When roots are configured, every path argument of
- * every mutating or reading tool must resolve inside one of them —
- * symlink-aware via realpath, so `..` and symlink escapes are denied.
+ * fact once at startup. When roots are configured, every path that is read or
+ * written must resolve inside one of them — symlink-aware via realpath, so
+ * `..` and symlink escapes are denied. A configured but unusable value is a
+ * startup error, never full access.
+ *
+ * Checks and the I/O that follows are separate system calls. Node offers no
+ * openat2-style resolution, so a hostile local process that swaps a parent
+ * directory in between is not fully excluded.
  */
 
 export class PolicyDeniedError extends Error {
-  constructor(path: string) {
-    super(`path '${path}' escapes configured workspace roots`);
+  constructor(path: string, reason = 'escapes configured workspace roots') {
+    super(`path '${path}' ${reason}`);
     this.name = 'PolicyDeniedError';
   }
 }
 
 export interface WorkspacePolicy {
-  enforced: boolean;
-  roots: string[];
+  readonly enforced: boolean;
+  readonly roots: readonly string[];
 }
 
 let loggedProfile = false;
 
-export function loadWorkspacePolicy(): WorkspacePolicy {
-  const raw = (process.env['HELA_ALLOWED_ROOTS'] || process.env['ALLOWED_ROOTS'] || '').trim();
-  if (!raw) {
-    if (!loggedProfile) {
-      loggedProfile = true;
-      console.error('[membrane-policy] no workspace roots configured — full-access profile (by design)');
-    }
-    return { enforced: false, roots: [] };
-  }
-  const roots = raw.split(':').map(r => r.trim()).filter(r => r.length > 0).map(r => resolve(r));
-  if (!loggedProfile) {
-    loggedProfile = true;
-    console.error(`[membrane-policy] enforcing workspace roots: ${roots.join(', ')}`);
-  }
-  return { enforced: true, roots };
+function logProfileOnce(message: string): void {
+  if (loggedProfile) return;
+  loggedProfile = true;
+  console.error(`[membrane-policy] ${message}`);
 }
 
-/** Resolve a path to its canonical location, tolerating non-existent tails. */
-async function canonical(target: string): Promise<string> {
-  const abs = isAbsolute(target) ? target : resolve(target);
+function canonicalRoot(variable: string, root: string): string {
   try {
-    return await fs.realpath(abs);
-  } catch {
-    // Walk up to the nearest existing ancestor, resolve it, re-append the rest.
-    const missing: string[] = [];
-    let cursor = abs;
-    for (;;) {
-      try {
-        return resolve(await fs.realpath(cursor), ...missing);
-      } catch {
-        const parent = resolve(cursor, '..');
-        if (parent === cursor) return resolve(cursor, ...missing);
-        missing.unshift(basename(cursor));
-        cursor = parent;
-      }
+    const canon = realpathSync(resolve(root));
+    if (statSync(canon).isDirectory()) return canon;
+  } catch (error) {
+    throw new Error(`${variable}: workspace root '${root}' cannot be resolved (${(error as NodeJS.ErrnoException).code ?? 'unknown error'})`);
+  }
+  throw new Error(`${variable}: workspace root '${root}' is not a directory`);
+}
+
+/** HELA_ALLOWED_ROOTS wins over its alias ALLOWED_ROOTS; an empty string counts as unset. */
+export function loadWorkspacePolicy(): WorkspacePolicy {
+  const variable = process.env['HELA_ALLOWED_ROOTS'] ? 'HELA_ALLOWED_ROOTS' : 'ALLOWED_ROOTS';
+  const raw = process.env[variable];
+  if (!raw) {
+    logProfileOnce('no workspace roots configured — full-access profile (by design)');
+    return Object.freeze({ enforced: false, roots: Object.freeze([]) });
+  }
+  const configured = raw.split(':').map(root => root.trim()).filter(root => root.length > 0);
+  if (configured.length === 0) throw new Error(`${variable} is set but names no workspace root`);
+  const roots = [...new Set(configured.map(root => canonicalRoot(variable, root)))];
+  logProfileOnce(`enforcing workspace roots: ${roots.join(', ')}`);
+  return Object.freeze({ enforced: true, roots: Object.freeze(roots) });
+}
+
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === 'ENOENT';
+}
+
+/**
+ * Canonical location of a path whose tail may not exist yet. Only a genuinely
+ * missing component counts as absent: permission, loop and I/O errors
+ * propagate, and a dangling link is refused because creating it would write
+ * wherever the link points.
+ */
+async function canonical(target: string): Promise<string> {
+  const missing: string[] = [];
+  let cursor = resolve(target);
+  for (;;) {
+    try {
+      return resolve(await fs.realpath(cursor), ...missing);
+    } catch (error) {
+      if (!isMissing(error)) throw error;
     }
+    const exists = await fs.lstat(cursor).then(() => true, error => {
+      if (isMissing(error)) return false;
+      throw error;
+    });
+    if (exists) throw new PolicyDeniedError(target, 'goes through a dangling symbolic link');
+    const parent = dirname(cursor);
+    if (parent === cursor) return resolve(cursor, ...missing);
+    missing.unshift(basename(cursor));
+    cursor = parent;
   }
 }
 
-function insideRoot(canon: string, root: string): boolean {
-  return canon === root || canon.startsWith(root.endsWith(sep) ? root : root + sep);
+/** True when `target` is `root` or below it; both must already be canonical. */
+export function isInside(target: string, root: string): boolean {
+  return target === root || target.startsWith(root.endsWith(sep) ? root : root + sep);
 }
 
 export async function assertContained(policy: WorkspacePolicy, target: string): Promise<string> {
+  if (!target || target.includes('\0')) throw new PolicyDeniedError(target.replace(/\0/g, '\\0'), 'is empty or contains NUL');
   const canon = await canonical(target);
-  if (!policy.enforced) return canon;
-  for (const root of policy.roots) {
-    const canonRoot = await canonical(root);
-    if (insideRoot(canon, canonRoot)) return canon;
-  }
+  if (!policy.enforced || policy.roots.some(root => isInside(canon, root))) return canon;
   throw new PolicyDeniedError(target);
+}
+
+/** Directories an unscoped scan may cover: the outermost configured roots, or the working directory without roots. */
+export async function scanRoots(policy: WorkspacePolicy): Promise<string[]> {
+  if (!policy.enforced) return [await fs.realpath(process.cwd())];
+  const outermost = policy.roots.filter(root => !policy.roots.some(other => other !== root && isInside(root, other)));
+  return Promise.all(outermost.map(root => assertContained(policy, root)));
 }
 
 /** Capability risk metadata per tool (P0-A6 contract, Membrane facet). */
@@ -122,27 +155,28 @@ const TOOL_PATH_KEYS: Record<string, string[]> = {
   get_directory_size: ['path'],
 };
 
-function pathsOf(tool: string, args: Record<string, unknown>): string[] {
-  const keys = TOOL_PATH_KEYS[tool];
-  if (!keys) return [];
-  const out: string[] = [];
-  for (const key of keys) {
-    const value: unknown = args[key];
-    if (typeof value === 'string' && value.length > 0) out.push(value);
-    else if (Array.isArray(value)) {
-      for (const item of value) if (typeof item === 'string' && item.length > 0) out.push(item);
-    }
-  }
-  return out;
+/** `..` after a link means something else to the kernel than to a lexical check, so it never reaches I/O. */
+function withoutParentSegments(path: string): string {
+  return path.split(/[\\/]/).includes('..') ? resolve(path) : path;
 }
 
 /**
- * Enforce the workspace policy for one tool call. No-op when the policy is
- * not enforced (full-access profile). Throws PolicyDeniedError on escape.
+ * Enforce the workspace policy for one tool call on its parsed arguments and
+ * return the arguments to execute with. A no-op when the policy is not
+ * enforced (full-access profile). Throws PolicyDeniedError on escape.
  */
-export async function policyCheck(policy: WorkspacePolicy, tool: string, args: Record<string, unknown>): Promise<void> {
-  if (!policy.enforced) return;
-  for (const target of pathsOf(tool, args)) {
+export async function policyCheck<T extends Record<string, unknown>>(policy: WorkspacePolicy, tool: string, args: T): Promise<T> {
+  if (!policy.enforced) return args;
+  const checked: Record<string, unknown> = { ...args };
+  const check = async (path: unknown): Promise<string> => {
+    if (typeof path !== 'string') throw new PolicyDeniedError(String(path), 'is not a string');
+    const target = withoutParentSegments(path);
     await assertContained(policy, target);
+    return target;
+  };
+  for (const key of TOOL_PATH_KEYS[tool] ?? []) {
+    const value = args[key];
+    checked[key] = Array.isArray(value) ? await Promise.all(value.map(check)) : await check(value);
   }
+  return checked as T;
 }

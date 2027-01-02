@@ -140,7 +140,7 @@ Provides cached directory listing with file details, sizes, and metadata for fas
 ```
 
 ### `file://search/cache/{query}`
-Caches results from file content and pattern searches across the filesystem.
+Searches file contents in the workspace roots, or in the working directory when no roots are set, and caches the result. A search covers at most 10,000 entries, 1,000 matching files, 10,000 matches, 1 MiB per file, 8 MiB of results and five seconds; `results.data.partial` is `true` when something was left out.
 
 **Resource Details:**
 - **Purpose**: Cache expensive search operations across large codebases
@@ -320,8 +320,26 @@ npm start
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `HELA_ALLOWED_ROOTS` (or `ALLOWED_ROOTS`) | *unset = full access* | Colon-separated workspace roots; when set, every path argument is canonicalized (symlink-aware, including non-existent tails) and tools outside the roots are denied. Directory listings, search and glob results skip symbolic links entirely, so a link inside a root cannot expose metadata or descendants outside it. Logged to stderr on startup either way. |
+| `HELA_ALLOWED_ROOTS` (or `ALLOWED_ROOTS`) | *unset = full access* | Colon-separated workspace roots; when set, every path that a tool or resource reads or writes is canonicalized (symlink-aware, including non-existent tails) and denied outside the roots. An omitted `directory` is checked as the working directory. Directory listings, search and glob results skip symbolic links entirely, so a link inside a root cannot expose metadata or descendants outside it. A root that is missing, or a value that names no root, stops the server from starting. Logged to stderr on startup either way. |
+| `HELA_MEMBRANE_HTTP_TOKEN` | *unset* | Bearer token for HTTP mode, at least 16 characters (`openssl rand -hex 32`). Required for every bind except `127.0.0.0/8` and `::1`. |
+| `HELA_MEMBRANE_HTTP_ALLOW_INSECURE` | *unset = off* | Only the exact value `true` (or the `--allow-insecure-http` flag) lets HTTP mode serve a network address without a token. Never overrides a configured token. |
+| `HELA_MEMBRANE_HTTP_ALLOWED_HOSTS` | *unset* | Comma-separated extra `Host` values, as `name` (at the listening port, or with no port) or `name:port`. Needed for DNS names, reverse proxies and mapped ports. |
+| `HELA_MEMBRANE_HTTP_ALLOWED_ORIGINS` | *unset = no browsers* | Comma-separated exact origins (`https://app.example.com`) that browsers may call from. Requests without an `Origin` header are unaffected. |
+| `HELA_MEMBRANE_HTTP_MAX_BODY_BYTES` | `1048576` | Largest HTTP request body. Raise it if clients write larger files over HTTP. |
 | `HELA_ENVELOPE` | *unset = off* | Set to `true` to wrap tool results in the canonical HeLaResult envelope (`ok/summary/data/artifacts/provenance/warnings/sideEffects/execution`; mutating tools also report `sideEffects`). Off = byte-identical legacy output. `verify_dataset_integrity` reports its outcome and `structuredContent` in both modes. |
+
+### HTTP mode
+
+```bash
+export HELA_MEMBRANE_HTTP_TOKEN="$(openssl rand -hex 32)"
+node dist/index.js --transport http --host 0.0.0.0 --port 8013
+```
+
+Clients send `Authorization: Bearer <token>`. HTTP mode binds to `0.0.0.0` by default and refuses to start there without a token; `--host 127.0.0.1` runs without one. Every route needs the token except `GET /healthz`, which reports only that the server is up.
+
+The `Host` header must match the bind address, a loopback name or, on a wildcard bind, one of the machine's own IP addresses, each at the listening port. Anything else, such as a DNS name or a port mapped by Docker or a proxy, has to be listed in `HELA_MEMBRANE_HTTP_ALLOWED_HOSTS`; otherwise the request gets 403 even with a valid token. Forwarding headers are never trusted.
+
+The server speaks plain HTTP, so the token is readable on the wire. Put TLS or an encrypted network (WireGuard, Tailscale, an SSH tunnel) in front of it. A proxy must forward the `Authorization` header.
 
 ### For Cursor IDE
 
@@ -975,7 +993,9 @@ Create archive from files.
 ```
 
 #### `extract_archive` - Extract Archive
-Extract archive to destination.
+Extract a ZIP archive to destination.
+
+Existing files are never overwritten, and nothing is written through a symbolic link: use a fresh destination directory. Entries with path traversal, links or special files are skipped and listed in `skipped` with a reason, and the result carries `status: "degraded"`. An archive may hold up to 10,000 entries, 128 MiB per file and 512 MiB in total; beyond that the extraction fails and removes what it wrote.
 
 **Parameters:**
 - `archivePath` (required): Archive file path
